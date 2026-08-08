@@ -15,14 +15,16 @@ the PA Wizard DigitalOcean droplet:
        "has_more": false, "results": [ ... ]}
 
   Records live in ``results``; ``has_more`` drives pagination.
-* **Pagination** is classic ``limit``/``offset``. ``limit`` defaults to 1000
-  and maxes at 5000. Keep requesting with ``offset += limit`` while
-  ``has_more`` is true.
+* **Pagination** is classic ``limit``/``offset`` over a stable ``ORDER BY id``.
+  Row sizes differ ~30x between datasets, so page size is set **per stream**
+  (see each stream's ``page_size``), not globally — ``tenant-users-settings``
+  is ~27 KB/row (~117 MB whole) and the API caps ``limit`` at 250 for it.
 
 Because the endpoints are full snapshots (no server-side ``modifiedOnOrAfter``
 filter — ``wizard-completions`` only accepts a ``days`` window), all streams
 here are full-table. ``target-snowflake`` MERGEs on the primary key, so
-re-pulling the snapshot each run is idempotent.
+re-pulling the snapshot each run is idempotent. The Singer SDK yields records
+page-by-page, so no dataset is buffered whole in memory.
 """
 
 from __future__ import annotations
@@ -44,11 +46,8 @@ if TYPE_CHECKING:
     import requests
     from singer_sdk.helpers.types import Context, Record
 
-# API-enforced bounds (see reporting-export-api.md).
+# API-enforced ceiling on any ``limit`` (see reporting-export-api.md).
 _MAX_PAGE_SIZE = 5000
-_DEFAULT_PAGE_SIZE = 1000
-_MIN_DAYS = 1
-_MAX_DAYS = 365
 
 
 class OffsetPaginator(BaseAPIPaginator):
@@ -85,6 +84,11 @@ class PaWizardStream(RESTStream):
     # Paths are not sensitive; logging them helps debugging.
     _LOG_REQUEST_METRIC_URLS = True
 
+    #: Per-stream page ``limit``. Overridden by each stream to match its measured
+    #: row size (reporting-export-api.md size table). ``tenant-users-settings``
+    #: MUST stay <= 250; the others are small.
+    page_size: int = 1000
+
     #: Top-level fields whose value is dynamic JSON (an object, or an array of
     #: objects of undocumented/variable shape). The Singer SDK silently strips
     #: nested keys not enumerated in the schema, so rather than lose data we
@@ -93,16 +97,15 @@ class PaWizardStream(RESTStream):
     json_string_fields: tuple[str, ...] = ()
 
     @property
+    def _limit(self) -> int:
+        """Return the effective page size, clamped to the API ceiling."""
+        return max(1, min(self.page_size, _MAX_PAGE_SIZE))
+
+    @property
     @override
     def url_base(self) -> str:
         """Return the API root, configurable via the ``api_url`` setting."""
         return self.config["api_url"].rstrip("/")
-
-    @property
-    def page_size(self) -> int:
-        """Return the page ``limit``, clamped to the API maximum (5000)."""
-        configured = int(self.config.get("page_size", _DEFAULT_PAGE_SIZE))
-        return max(1, min(configured, _MAX_PAGE_SIZE))
 
     @property
     @override
@@ -125,8 +128,8 @@ class PaWizardStream(RESTStream):
 
     @override
     def get_new_paginator(self) -> OffsetPaginator:
-        """Create an offset paginator seeded with the configured page size."""
-        return OffsetPaginator(self.page_size)
+        """Create an offset paginator seeded with this stream's page size."""
+        return OffsetPaginator(self._limit)
 
     @override
     def get_url_params(
@@ -141,7 +144,7 @@ class PaWizardStream(RESTStream):
         ``wizard-completions``'s ``days``) call ``super()`` first.
         """
         del context
-        return {"limit": self.page_size, "offset": next_page_token or 0}
+        return {"limit": self._limit, "offset": next_page_token or 0}
 
     @override
     def post_process(self, row: Record, context: Context | None = None) -> Record | None:
@@ -161,5 +164,9 @@ class PaWizardStream(RESTStream):
         for field in self.json_string_fields:
             value = row.get(field)
             if isinstance(value, (dict, list)):
-                row[field] = json.dumps(value)
+                # default=str: the SDK parses JSON numbers as Decimal (to preserve
+                # precision), which stdlib json.dumps can't serialize. Rendering
+                # them as strings inside the blob keeps full precision; dbt casts
+                # after TRY_PARSE_JSON.
+                row[field] = json.dumps(value, default=str)
         return row

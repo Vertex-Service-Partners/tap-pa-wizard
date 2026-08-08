@@ -40,12 +40,6 @@ class TapPaWizard(Tap):
             ),
         ),
         th.Property(
-            "page_size",
-            th.IntegerType,
-            default=1000,
-            description="Pagination 'limit' per request (API maximum is 5000).",
-        ),
-        th.Property(
             "wizard_completions_days",
             th.IntegerType,
             default=365,

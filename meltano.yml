@@ -14,8 +14,8 @@ plugins:
         - about
       config:
         api_url: https://schedule.vertexservicepartners.com
-        page_size: 1000
         wizard_completions_days: 365
+      # Page sizes are per-stream (see each stream's page_size); no global knob.
       # api_token is supplied via TAP_PA_WIZARD_API_TOKEN in the environment.
   loaders:
     - name: target-jsonl

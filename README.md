@@ -13,11 +13,11 @@ warehouse (Snowflake `ARCH_RAW`, via `target-snowflake`, once wired into
 
 ## Streams
 
-| Stream                  | Endpoint                              | Replication              | Primary key |
-|-------------------------|---------------------------------------|--------------------------|-------------|
-| `user_tenant_data`      | `GET /api/reporting/user-tenant-data` | full table (snapshot)    | `id`        |
-| `tenant_users_settings` | `GET /api/reporting/tenant-users-settings` | full table (snapshot) | `id`     |
-| `wizard_completions`    | `GET /api/reporting/wizard-completions?days=N` | full table (rolling `days` window) | `id` |
+| Stream                  | Endpoint                              | Replication              | Rows (8/8) | Page size | Primary key |
+|-------------------------|---------------------------------------|--------------------------|-----------:|----------:|-------------|
+| `user_tenant_data`      | `GET /api/reporting/user-tenant-data` | full table (snapshot)    | 513        | 500       | `id`        |
+| `tenant_users_settings` | `GET /api/reporting/tenant-users-settings` | full table (snapshot) | 4,386   | **250**   | `id`        |
+| `wizard_completions`    | `GET /api/reporting/wizard-completions?days=N` | full table (rolling `days` window) | 116 (90 d) | 1000 | `id` |
 
 > **Full-table, not incremental.** None of the export endpoints accept a
 > `modifiedOnOrAfter`-style filter, so every run pulls the full snapshot (or, for
@@ -25,26 +25,37 @@ warehouse (Snowflake `ARCH_RAW`, via `target-snowflake`, once wired into
 > primary key, so this is idempotent and completions already landed stay in the
 > warehouse even after they age past the `days` window.
 >
+> **Page size is per-stream, not global.** Row sizes differ ~30×.
+> `tenant_users_settings` is ~27 KB/row (~117 MB whole) and the API caps its
+> `limit` at **250** — never raise it. The Singer SDK yields page-by-page, so no
+> dataset is buffered whole in memory.
+>
 > **`wizard_completions` history is capped at 365 days** — the API clamps `days`
 > to 1–365, so anything older than a year is unreachable via this endpoint.
 >
-> **Schema note:** all three schemas are **doc-derived** (from
-> `reporting-export-api.md`) and not yet validated against live data — at the
-> time of writing the `/api/reporting/*` routes returned `404` (not deployed).
-> Re-verify once they're live: the SDK logs `not found in catalog schema` for
-> any live field missing from a schema. Fields documented only as `json` /
-> `json[]` (roles, permissions, trades, `po_data`, `created_job_ids`) are
-> JSON-encoded to string columns so the SDK can't silently strip their nested
-> keys — `TRY_PARSE_JSON` them downstream in dbt.
+> **Always-empty fields (verified 8/8, kept for forward-compat):**
+> `wizard_completions.completed_trades` (0/142 — its docs lie; derive trades from
+> `po_data[].tradeName`, spine off `created_job_ids`), `user_tenant_data`'s
+> `tenant_business_unit` and `tenant_user_permissions` (0/513 — use
+> `tenant_users_settings.permissions` instead).
+>
+> **Dynamic `json`/`json[]`-of-object fields** (`tenant_user_roles`,
+> `tenant_user_permissions`, `completed_trades`, `unfinished_trades`, `po_data`)
+> are JSON-encoded to string columns so the SDK can't silently strip their nested
+> keys — `TRY_PARSE_JSON` them downstream in dbt. Plain scalar arrays (`role`,
+> `permissions`, `created_job_ids`, `tenant_ids`, …) stay native VARIANT arrays.
 
 ## Configuration
 
 | Setting                   | Required | Default                                        | Description |
 |---------------------------|----------|------------------------------------------------|-------------|
 | `api_token`               | yes      | —                                              | Bearer token for the reporting API (**secret**). Same token as the weekly usage-metrics email. |
-| `api_url`                 | no       | `https://schedule.vertexservicepartners.com`   | Base URL of the PA Wizard host (no trailing `/api`). |
-| `page_size`               | no       | `1000`                                         | Pagination `limit` per request (API max 5000). |
+| `api_url`                 | no       | `https://schedule.vertexservicepartners.com`   | Base URL of the PA Wizard host (no trailing `/api`, no trailing slash on paths). |
 | `wizard_completions_days` | no       | `365`                                          | Look-back window for `wizard_completions` (clamped 1–365). |
+
+Page sizes are fixed per-stream in code (see the Streams table); there is no
+global `page_size` knob, since one size can't fit datasets that differ 30× in
+row size.
 
 ### The token
 
@@ -69,24 +80,28 @@ export TAP_PA_WIZARD_API_TOKEN="$(az keyvault secret show \
   `user_tenant_data`/`tenant_users_settings`, but a **string** ServiceTitan
   tenant id in `wizard_completions`. The schemas reflect this — don't "fix" it.
 * **`tenant_password` is never returned** by the API. Never expect or request it.
+* **No trailing slash on paths.** `.../wizard-completions/` returns `404` even
+  though the route is live — that's the likeliest false-404 you'd hit.
+* **Don't schedule pulls between 02:00–03:00 UTC.** The nightly ServiceTitan sync
+  rewrites the tables behind `user_tenant_data` and `tenant_users_settings`, and
+  offset pagination can skip or repeat rows mid-rewrite. Enforce this in the
+  dagster-vertex schedule when wiring the pipeline.
 
-### Route status (deploy gate)
+### Route status
 
-The `/api/reporting/*` routes are only live after Vertex Home is deployed to
-`schedule.vertexservicepartners.com` and Django is restarted. Check before
-running:
+Routes went live 2026-08-08. Sanity check (expect `401`):
 
 ```bash
 curl -sS -o /dev/null -w "%{http_code}\n" \
   "https://schedule.vertexservicepartners.com/api/reporting/wizard-completions"
-# 401 = live (proceed) · 404 = not deployed (ask Joey) · 503 = droplet token unset
+# 401 = live · 200 = live (valid token sent) · 404 = wrong URL / stale Django (check trailing slash first, then ask Joey) · 503 = droplet token unset
 ```
 
 ## Develop
 
 ```bash
 uv venv && source .venv/bin/activate
-uv pip install -e '.[test,s3]'
+uv pip install -e '.[s3]' && uv pip install --group test
 
 # Plugin sanity (no network)
 tap-pa-wizard --about
@@ -109,9 +124,8 @@ uvx meltano run tap-pa-wizard target-jsonl
 
 ## Next steps (wiring into the Vertex stack)
 
-1. Ask Joey to deploy Vertex Home so `/api/reporting/*` returns `401` (not `404`).
-2. Smoke-test with a real token; confirm zero `not found in catalog schema`
-   warnings and fix any schema gaps the live data reveals.
-3. Publish this repo, then wire it into `dagster-vertex` per tenant (Meltano
+1. ~~Routes live (2026-08-08) and smoke-tested against production~~ ✅
+2. Publish this repo, then wire it into `dagster-vertex` per tenant (Meltano
    `MeltanoPipeline` → `target-snowflake`, schema `PA_WIZARD_RAW_<TENANT>`),
-   and add the dbt `arch_prep/pa_wizard/stg_pa_wizard__*` staging layer.
+   scheduling **outside 02:00–03:00 UTC**.
+3. Add the dbt `arch_prep/pa_wizard/stg_pa_wizard__*` staging layer.

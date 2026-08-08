@@ -10,6 +10,7 @@ with no credentials and pin the schema/behavior decisions that are easy to
 from __future__ import annotations
 
 import os
+from decimal import Decimal
 
 import pytest
 from singer_sdk.testing import get_tap_test_class
@@ -25,17 +26,25 @@ from tap_pa_wizard.tap import TapPaWizard
 ALL_STREAMS = (UserTenantDataStream, TenantUsersSettingsStream, WizardCompletionsStream)
 
 # (stream class, field) pairs that must be typed as JSON-encoded strings, not
-# dropped by the SDK's nested-key stripping.
+# dropped by the SDK's nested-key stripping. These are the fields documented as
+# json/json[] of objects (not plain scalar arrays).
 JSON_STRING_FIELDS = [
     (UserTenantDataStream, "tenant_user_roles"),
     (UserTenantDataStream, "tenant_user_permissions"),
-    (TenantUsersSettingsStream, "role"),
-    (TenantUsersSettingsStream, "permissions"),
     (WizardCompletionsStream, "completed_trades"),
     (WizardCompletionsStream, "unfinished_trades"),
-    (WizardCompletionsStream, "created_job_ids"),
     (WizardCompletionsStream, "po_data"),
 ]
+
+# tenant-users-settings is capped at 250 by the API (~27 KB/row). The others
+# are small. These are the values Joey verified against production.
+EXPECTED_PAGE_SIZES = [
+    (UserTenantDataStream, 500),
+    (TenantUsersSettingsStream, 250),
+    (WizardCompletionsStream, 1000),
+]
+
+TENANT_SETTINGS_MAX_PAGE_SIZE = 250
 
 
 class _FakeResponse:
@@ -79,6 +88,37 @@ def test_dynamic_fields_are_json_strings(cls: type, field: str) -> None:
     assert cls.schema["properties"][field]["type"] == ["string", "null"]
 
 
+def test_settings_role_and_permissions_are_string_arrays() -> None:
+    """role/permissions are string[] (name lists), not JSON-encoded objects."""
+    props = TenantUsersSettingsStream.schema["properties"]
+    for field in ("role", "permissions"):
+        assert props[field]["type"] == ["array", "null"]
+        assert props[field]["items"]["type"] == ["string"]
+        assert field not in TenantUsersSettingsStream.json_string_fields
+
+
+def test_created_job_ids_is_int_array() -> None:
+    """created_job_ids is a plain int[] of ServiceTitan job ids, not JSON-encoded."""
+    prop = WizardCompletionsStream.schema["properties"]["created_job_ids"]
+    assert prop["type"] == ["array", "null"]
+    assert prop["items"]["type"] == ["integer"]
+    assert "created_job_ids" not in WizardCompletionsStream.json_string_fields
+
+
+# --------------------------------------------------------------------------- #
+# Per-stream page sizes
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(("cls", "expected"), EXPECTED_PAGE_SIZES)
+def test_page_size_per_stream(cls: type, expected: int) -> None:
+    """Each stream carries its measured page size (reporting-export-api.md)."""
+    assert cls.page_size == expected
+
+
+def test_tenant_settings_never_exceeds_api_cap() -> None:
+    """tenant-users-settings must never page above the API's 250 ceiling."""
+    assert TenantUsersSettingsStream.page_size <= TENANT_SETTINGS_MAX_PAGE_SIZE
+
+
 # --------------------------------------------------------------------------- #
 # post_process
 # --------------------------------------------------------------------------- #
@@ -98,20 +138,30 @@ def test_post_process_keeps_valid_pk() -> None:
 
 
 def test_post_process_json_encodes_dynamic_fields() -> None:
-    """Object/array dynamic fields come out as JSON strings ready for TRY_PARSE_JSON."""
+    """Object/array dynamic fields come out as JSON strings; typed arrays are left alone."""
     stream = _stream(WizardCompletionsStream)
     row = stream.post_process(
         {
             "id": 1,
-            "completed_trades": [{"id": 2, "name": "Roofing"}],
-            "created_job_ids": [111, 222],
-            "po_data": {"total": "5.00"},
+            "completed_trades": [],
+            "po_data": [{"tradeName": "Roof Replacement", "tradeId": 7}],
+            "created_job_ids": [111, 222],  # typed int[] — must NOT be stringified
         },
     )
     assert row is not None
-    assert row["completed_trades"] == '[{"id": 2, "name": "Roofing"}]'
-    assert row["created_job_ids"] == "[111, 222]"
-    assert row["po_data"] == '{"total": "5.00"}'
+    assert row["completed_trades"] == "[]"
+    assert row["po_data"] == '[{"tradeName": "Roof Replacement", "tradeId": 7}]'
+    assert row["created_job_ids"] == [111, 222]
+
+
+def test_post_process_json_encodes_decimals() -> None:
+    """Numbers arrive as Decimal (SDK parse_float); encoding po_data must not crash."""
+    stream = _stream(WizardCompletionsStream)
+    row = stream.post_process(
+        {"id": 1, "po_data": [{"tradeName": "Roof", "price": Decimal("5.00")}]},
+    )
+    assert row is not None
+    assert row["po_data"] == '[{"tradeName": "Roof", "price": "5.00"}]'
 
 
 def test_post_process_leaves_scalar_dynamic_field_untouched() -> None:
@@ -147,17 +197,11 @@ def test_offset_paginator_stops_on_malformed_body() -> None:
     assert paginator.finished
 
 
-def test_get_url_params_limit_and_offset() -> None:
-    """Base streams request limit + offset; offset comes from the page token."""
-    stream = _stream(UserTenantDataStream, page_size=500)
+def test_get_url_params_uses_stream_page_size() -> None:
+    """Base streams request their own limit + the offset from the page token."""
+    stream = _stream(UserTenantDataStream)  # page_size 500
     assert stream.get_url_params(None, 0) == {"limit": 500, "offset": 0}
     assert stream.get_url_params(None, 500) == {"limit": 500, "offset": 500}
-
-
-def test_page_size_clamped_to_api_max() -> None:
-    """page_size never exceeds the API's documented 5000 ceiling."""
-    api_max = 5000
-    assert _stream(UserTenantDataStream, page_size=99999).page_size == api_max
 
 
 # --------------------------------------------------------------------------- #
@@ -165,7 +209,7 @@ def test_page_size_clamped_to_api_max() -> None:
 # --------------------------------------------------------------------------- #
 def test_wizard_url_params_include_days() -> None:
     """wizard-completions adds the days look-back on top of limit/offset."""
-    stream = _stream(WizardCompletionsStream, page_size=1000, wizard_completions_days=30)
+    stream = _stream(WizardCompletionsStream, wizard_completions_days=30)
     assert stream.get_url_params(None, 0) == {"limit": 1000, "offset": 0, "days": 30}
 
 
