@@ -1,0 +1,23 @@
+version: 1
+default_environment: dev
+environments:
+  - name: dev
+plugins:
+  extractors:
+    - name: tap-pa-wizard
+      namespace: tap_pa_wizard
+      pip_url: -e .
+      capabilities:
+        - state
+        - catalog
+        - discover
+        - about
+      config:
+        api_url: https://schedule.vertexservicepartners.com
+        page_size: 1000
+        wizard_completions_days: 365
+      # api_token is supplied via TAP_PA_WIZARD_API_TOKEN in the environment.
+  loaders:
+    - name: target-jsonl
+      variant: andyh1203
+      pip_url: target-jsonl
